@@ -68,7 +68,7 @@ mod string_collect {
 
         pub fn into_string(self) -> Result<String> {
             if let Some(incomplete) = self.incomplete {
-                Err(Error::Utf8(format!("incomplete string: {:?}", incomplete)))
+                Err(Error::Utf8(format!("incomplete string: {incomplete:?}")))
             } else {
                 Ok(self.data)
             }
@@ -96,24 +96,22 @@ enum IncompleteMessageCollector {
 impl IncompleteMessage {
     /// Create new.
     #[cfg(not(feature = "deflate"))]
-    pub fn new(message_type: IncompleteMessageType) -> Self {
+    pub fn new(message_type: MessageType) -> Self {
         IncompleteMessage {
             collector: match message_type {
-                IncompleteMessageType::Binary => IncompleteMessageCollector::Binary(Vec::new()),
-                IncompleteMessageType::Text => {
-                    IncompleteMessageCollector::Text(StringCollector::new())
-                }
+                MessageType::Binary => IncompleteMessageCollector::Binary(Vec::new()),
+                MessageType::Text => IncompleteMessageCollector::Text(StringCollector::new()),
             },
         }
     }
 
     /// Create new.
     #[cfg(feature = "deflate")]
-    pub fn new(message_type: IncompleteMessageType, compressed: bool) -> Self {
+    pub fn new(message_type: MessageType, compressed: bool) -> Self {
         IncompleteMessage {
             collector: match message_type {
-                IncompleteMessageType::Binary => IncompleteMessageCollector::Binary(Vec::new()),
-                IncompleteMessageType::Text => {
+                MessageType::Binary => IncompleteMessageCollector::Binary(Vec::new()),
+                MessageType::Text => {
                     IncompleteMessageCollector::Text(StringCollector::new())
                 }
             },
@@ -171,7 +169,7 @@ impl IncompleteMessage {
 }
 
 /// The type of incomplete message.
-pub enum IncompleteMessageType {
+pub enum MessageType {
     Text,
     Binary,
 }

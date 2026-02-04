@@ -11,7 +11,7 @@ use self::{
         coding::{CloseCode, Control as OpCtl, Data as OpData, OpCode},
         Frame, FrameCodec,
     },
-    message::{IncompleteMessage, IncompleteMessageType},
+    message::{IncompleteMessage, MessageType},
 };
 #[cfg(feature = "handshake")]
 use crate::handshake::headers::SecWebsocketExtensions;
@@ -279,6 +279,11 @@ impl<Stream> WebSocket<Stream> {
                 part, role, config, extensions,
             ),
         }
+    }
+
+    /// Consumes the `WebSocket` and returns the underlying stream.
+    pub fn into_inner(self) -> Stream {
+        self.socket
     }
 
     /// Returns a shared reference to the inner stream.
@@ -661,12 +666,16 @@ impl WebSocketContext {
         let should_flush = if let Some(msg) = self.additional_send.take() {
             trace!("Sending pong/close");
             match self.buffer_frame(stream, msg) {
-                Err(Error::WriteBufferFull(Message::Frame(msg))) => {
+                Err(Error::WriteBufferFull(msg)) => {
                     // if an system message would exceed the buffer put it back in
                     // `additional_send` for retry. Otherwise returning this error
                     // may not make sense to the user, e.g. calling `flush`.
-                    self.set_additional(msg);
-                    false
+                    if let Message::Frame(msg) = *msg {
+                        self.set_additional(msg);
+                        false
+                    } else {
+                        unreachable!()
+                    }
                 }
                 Err(err) => return Err(err),
                 Ok(_) => true,
@@ -710,7 +719,7 @@ impl WebSocketContext {
 
     /// Try to decode one message frame. May return None.
     fn read_message_frame(&mut self, stream: &mut impl Read) -> Result<Option<Message>> {
-        if let Some(frame) = self
+        let frame = match self
             .frame
             .read_frame(
                 stream,
@@ -720,27 +729,39 @@ impl WebSocketContext {
             )
             .check_connection_reset(self.state)?
         {
-            if !self.state.can_read() {
-                return Err(Error::Protocol(ProtocolError::ReceivedAfterClosing));
+            None => {
+                // Connection closed by peer
+                return match replace(&mut self.state, WebSocketState::Terminated) {
+                    WebSocketState::ClosedByPeer | WebSocketState::CloseAcknowledged => {
+                        Err(Error::ConnectionClosed)
+                    }
+                    _ => Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)),
+                };
             }
-            // MUST be 0 unless an extension is negotiated that defines meanings
-            // for non-zero values.  If a nonzero value is received and none of
-            // the negotiated extensions defines the meaning of such a nonzero
-            // value, the receiving endpoint MUST _Fail the WebSocket
-            // Connection_.
+            Some(frame) => frame,
+        };
+
+        if !self.state.can_read() {
+            return Err(Error::Protocol(ProtocolError::ReceivedAfterClosing));
+        }
+        // MUST be 0 unless an extension is negotiated that defines meanings
+        // for non-zero values.  If a nonzero value is received and none of
+        // the negotiated extensions defines the meaning of such a nonzero
+        // value, the receiving endpoint MUST _Fail the WebSocket
+        // Connection_.
             let is_compressed = {
-                let hdr = frame.header();
+            let hdr = frame.header();
                 if (hdr.rsv1 && !self.has_compression()) || hdr.rsv2 || hdr.rsv3 {
-                    return Err(Error::Protocol(ProtocolError::NonZeroReservedBits));
-                }
+                return Err(Error::Protocol(ProtocolError::NonZeroReservedBits));
+            }
 
                 hdr.rsv1
             };
 
-            if self.role == Role::Client && frame.is_masked() {
-                // A client MUST close a connection if it detects a masked frame. (RFC 6455)
-                return Err(Error::Protocol(ProtocolError::MaskedFrameFromServer));
-            }
+        if self.role == Role::Client && frame.is_masked() {
+            // A client MUST close a connection if it detects a masked frame. (RFC 6455)
+            return Err(Error::Protocol(ProtocolError::MaskedFrameFromServer));
+        }
 
             match frame.header().opcode {
                 OpCode::Control(ctl) => {
@@ -773,116 +794,80 @@ impl WebSocketContext {
                     }
                 }
 
-                OpCode::Data(data) => {
-                    let fin = frame.header().is_final;
-                    match data {
-                        OpData::Continue => {
-                            if self.incomplete.is_none() {
-                                return Err(Error::Protocol(
-                                    ProtocolError::UnexpectedContinueFrame,
-                                ));
-                            }
+            OpCode::Data(data) => {
+                let fin = frame.header().is_final;
 
-                            if is_compressed {
-                                return Err(Error::Protocol(
-                                    ProtocolError::CompressedContinueFrame,
-                                ));
-                            }
+                let mut payload = frame.into_payload();
+                #[cfg(feature = "deflate")]
+                {
+                if is_compressed || self.incomplete.as_mut().is_some_and(|m| m.compressed()) {
 
-                            self.extend_incomplete(frame.into_payload(), fin)
+                        payload = self.extensions
+                        .as_mut()
+                        .and_then(|x| x.compression.as_mut())
+                        .unwrap()
+                        .decompress(payload.into(), fin)?
+
+                }
+                }
+                #[cfg(not(feature = "deflate"))]
+                {
+                    payload = payload;
+                }
+
+                
+
+
+                let payload = match (data, self.incomplete.as_mut()) {
+                    (OpData::Continue, None) => Err(ProtocolError::UnexpectedContinueFrame),
+                    (OpData::Continue, Some(incomplete)) => {
+                        if is_compressed {
+                            return Err(Error::Protocol(
+                                ProtocolError::CompressedContinueFrame,
+                            ));
                         }
+                      
+                        incomplete.extend(payload, self.config.max_message_size)?;
+                        
+                        Ok(None)
+                    }
+                    (_, Some(_)) => Err(ProtocolError::ExpectedFragment(data)),
+                    (OpData::Text, _) => Ok(Some((payload, MessageType::Text))),
+                    (OpData::Binary, _) => Ok(Some((payload, MessageType::Binary))),
+                    (OpData::Reserved(i), _) => Err(ProtocolError::UnknownDataFrameType(i)),
+                }?;
 
-                        c if self.incomplete.is_some() => {
-                            Err(Error::Protocol(ProtocolError::ExpectedFragment(c)))
-                        }
-                        OpData::Text | OpData::Binary if fin => {
-                            let payload = frame.into_payload();
-
-                            #[cfg(feature = "deflate")]
-                            let payload = if is_compressed {
-                                // `msg.compressed()` is only true when compression is enabled so it's safe to unwrap
-                                self.extensions
-                                    .as_mut()
-                                    .and_then(|x| x.compression.as_mut())
-                                    .unwrap()
-                                    .decompress(payload.into(), fin)?
-                            } else {
-                                payload
-                            };
-
+                match (payload, fin) {
+                    (None, true) => Ok(Some(self.incomplete.take().unwrap().complete()?)),
+                    (None, false) => Ok(None),
+                    (Some((payload, t)), fin) => {
+                        if fin {
                             check_max_size(payload.len(), self.config.max_message_size)?;
 
-                            match data {
-                                OpData::Text => Ok(Some(Message::Text(payload.try_into()?))),
-                                OpData::Binary => Ok(Some(Message::Binary(payload))),
-                                _ => panic!("Bug: message is not text nor binary"),
+                            match t {
+                                MessageType::Text => Ok(Some(Message::Text(payload.try_into()?))),
+                                MessageType::Binary => Ok(Some(Message::Binary(payload))),
                             }
-                        }
-                        OpData::Text | OpData::Binary => {
-                            let message_type = match data {
-                                OpData::Text => IncompleteMessageType::Text,
-                                OpData::Binary => IncompleteMessageType::Binary,
-                                _ => panic!("Bug: message is not text nor binary"),
-                            };
+                        } else {
 
                             #[cfg(feature = "deflate")]
                             {
-                                self.incomplete =
-                                    Some(IncompleteMessage::new(message_type, is_compressed));
+                                let mut incomplete = IncompleteMessage::new(t, is_compressed);
+                                incomplete.extend(payload, self.config.max_message_size)?;
+                                self.incomplete = Some(incomplete);
                             }
                             #[cfg(not(feature = "deflate"))]
                             {
-                                self.incomplete = Some(IncompleteMessage::new(message_type));
+                                let mut incomplete = IncompleteMessage::new(t);
+                                incomplete.extend(payload, self.config.max_message_size)?;
+                                self.incomplete = Some(incomplete);
                             }
-
-                            self.extend_incomplete(frame.into_payload(), fin)
-                        }
-                        OpData::Reserved(i) => {
-                            Err(Error::Protocol(ProtocolError::UnknownDataFrameType(i)))
+                            Ok(None)
                         }
                     }
                 }
-            } // match opcode
-        } else {
-            // Connection closed by peer
-            match replace(&mut self.state, WebSocketState::Terminated) {
-                WebSocketState::ClosedByPeer | WebSocketState::CloseAcknowledged => {
-                    Err(Error::ConnectionClosed)
-                }
-                _ => Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)),
             }
-        }
-    }
-
-    // Inlining this seems to be a big performance win.
-    // I suspect it allows the compiler to prove self.incomplete is not None.
-    #[inline(always)]
-    fn extend_incomplete(&mut self, data: Bytes, is_final: bool) -> Result<Option<Message>> {
-        let msg = self.incomplete.as_mut().unwrap();
-
-        #[cfg(feature = "deflate")]
-        if msg.compressed() {
-            // `msg.compressed()` is only true when compression is enabled so it's safe to unwrap
-            let data = self
-                .extensions
-                .as_mut()
-                .and_then(|x| x.compression.as_mut())
-                .unwrap()
-                .decompress(data.into(), is_final)?;
-
-            msg.extend(data, self.config.max_message_size)?;
-        } else {
-            msg.extend(data, self.config.max_message_size)?;
-        }
-
-        #[cfg(not(feature = "deflate"))]
-        msg.extend(data, self.config.max_message_size)?;
-
-        if is_final {
-            Ok(Some(self.incomplete.take().unwrap().complete()?))
-        } else {
-            Ok(None)
-        }
+        } // match opcode
     }
 
     /// Received a close frame. Tells if we need to return a close frame to the user.
